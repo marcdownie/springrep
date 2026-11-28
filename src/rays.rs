@@ -19,7 +19,7 @@ use crate::{
         face_domain,
     },
     error::{Error, Result},
-    geom::{Curve, Line},
+    geom::{Curve, Line, Surface},
     math::{Aabb, Point3, Vec3},
     mesh::{
         self,
@@ -61,6 +61,73 @@ pub struct Rays<'a> {
     b: &'a Brep,
     seeds: Arc<Seeds>,
     domains: Vec<Domain>,
+    /// For a convex solid, the region each face's surface bounds: the solid is where every one
+    /// holds the point. `None` for any other arena.
+    convex: Option<Vec<Region>>,
+}
+
+/// The side of a face's surface the solid lies on, for a surface whose inner side is convex.
+#[derive(Clone, Copy, Debug)]
+enum Region {
+    /// Points with `(p − origin)·out ≤ 0`.
+    Half { origin: Point3, out: Vec3 },
+    /// Points within `radius` of the centre.
+    Ball { centre: Point3, radius: f64 },
+    /// Points within `radius` of the axis through `origin` along `axis`.
+    Tube { origin: Point3, axis: Vec3, radius: f64 },
+}
+
+impl Region {
+    /// How far `p` lies outside the region, negative inside.
+    fn outside(&self, p: Point3) -> f64 {
+        match *self {
+            Region::Half { origin, out } => (p - origin).dot(out),
+            Region::Ball { centre, radius } => p.dist(centre) - radius,
+            Region::Tube { origin, axis, radius } => {
+                let w = p - origin;
+                (w - axis * w.dot(axis)).norm() - radius
+            }
+        }
+    }
+
+    /// The region inside face `f`'s surface, where that region is convex and the face's
+    /// material lies within it.
+    fn of(b: &Brep, f: FaceId) -> Option<Region> {
+        let face = b.face(f);
+        match &face.surface {
+            Surface::Plane(s) => Some(Region::Half {
+                origin: s.frame.origin,
+                out: if face.reversed { -s.frame.z } else { s.frame.z },
+            }),
+            Surface::Sphere(s) if !face.reversed && s.radius > 0.0 => Some(Region::Ball {
+                centre: s.frame.origin,
+                radius: s.radius,
+            }),
+            Surface::Cylinder(s) if !face.reversed && s.radius > 0.0 => Some(Region::Tube {
+                origin: s.frame.origin,
+                axis: s.frame.z,
+                radius: s.radius,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// PROTOTYPE. The regions of a convex solid's faces: the arena is one solid of one shell, each
+/// face lies on a surface whose inner side is convex, and every point of the seed mesh and every
+/// vertex is inside every face's region. Sampled, so not yet a proof of convexity.
+fn convex_regions(b: &Brep, seeds: &Seeds) -> Option<Vec<Region>> {
+    let mut solids = b.solid_ids();
+    let s = solids.next()?;
+    if solids.next().is_some() || b.solid(s).shells.len() != 1 {
+        return None;
+    }
+    let regions: Vec<Region> = b.face_ids().map(|f| Region::of(b, f)).collect::<Option<_>>()?;
+    let slack = tol::LINEAR;
+    let inside = |q: Point3| regions.iter().all(|r| r.outside(q) <= slack);
+    let points = seeds.tris.iter().flat_map(|(_, t)| t.iter().copied());
+    let vertices = b.vertex_ids().map(|v| b.vertex(v).point);
+    points.chain(vertices).all(inside).then_some(regions)
 }
 
 /// Where a ray's search starts: the arena's seed mesh, triangle by triangle.
@@ -113,6 +180,11 @@ impl<'a> Rays<'a> {
             b,
             seeds: b.arena().rays.get_or_init(|| Seeds::new(b)).clone()?,
             domains: b.face_ids().map(|f| face_domain(b, f)).collect(),
+            convex: None,
+        })
+        .map(|mut r| {
+            r.convex = convex_regions(b, &r.seeds);
+            r
         })
     }
 
@@ -125,6 +197,25 @@ impl<'a> Rays<'a> {
             return Some(false);
         }
         let reach = &self.seeds.reach;
+        // The arena lies within the deflection of its mesh's box.
+        let pad = self.seeds.deflection + tol::LINEAR;
+        if (0..3).any(|k| p[k] < reach.min[k] - pad || p[k] > reach.max[k] + pad) {
+            return Some(false);
+        }
+        if let Some(regions) = &self.convex {
+            let out = regions.iter().map(|r| r.outside(p)).fold(f64::NEG_INFINITY, f64::max);
+            if out > tol::LINEAR {
+                return Some(false);
+            }
+            if out < -tol::LINEAR {
+                return Some(true);
+            }
+            // Inside a convex solid, the distance to its boundary is the least distance to its
+            // faces' surfaces: exactly `-out`.
+            if out <= 0.0 {
+                return None;
+            }
+        }
         let far = reach.min.dist(p).max(reach.max.dist(p)) + reach.diagonal() + 1.0;
         DIRECTIONS.iter().find_map(|d| {
             let d = Vec3::from_array(*d).unit()?;

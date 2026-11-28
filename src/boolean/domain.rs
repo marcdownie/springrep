@@ -818,15 +818,26 @@ impl Domain {
     /// A point well inside the domain: the candidate on a grid of scan lines farthest from the
     /// boundary that the exact winding number confirms is inside.
     pub(crate) fn interior_point(&self) -> Option<Vec2> {
-        self.interior_points()
-            .first()
-            .copied()
+        // The exact winding number is the dear part: asked of the candidates in turn, only until
+        // one is inside.
+        self.interior_candidates()
+            .into_iter()
+            .find(|&c| self.winding(c) != 0)
             .or_else(|| self.interior_point_from_boundary())
     }
 
     /// Points inside the domain, farthest from the boundary first: the candidates of
     /// [`Domain::interior_point`] that the exact winding number confirms.
     pub(crate) fn interior_points(&self) -> Vec<Vec2> {
+        self.interior_candidates()
+            .into_iter()
+            .filter(|&c| self.winding(c) != 0)
+            .collect()
+    }
+
+    /// The eight points on a grid of scan lines farthest from the domain's polygon, farthest
+    /// first, none yet confirmed inside.
+    fn interior_candidates(&self) -> Vec<Vec2> {
         let polys = self.polygons(48);
         let sc = self.scale();
         let scaled = |p: Vec2| Vec2::new(p.x * sc.x, p.y * sc.y);
@@ -875,12 +886,7 @@ impl Domain {
         }
         let mut scored: Vec<(f64, Vec2)> = cands.into_iter().map(|c| (clearance(c), c)).collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored
-            .into_iter()
-            .take(8)
-            .filter(|&(_, c)| self.winding(c) != 0)
-            .map(|(_, c)| c)
-            .collect()
+        scored.into_iter().take(8).map(|(_, c)| c).collect()
     }
 
     /// An interior point found from the exact boundary rather than its polygon, for a domain
