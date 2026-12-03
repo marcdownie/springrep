@@ -241,3 +241,30 @@ fn convex_corners_and_both_rims_round_in_one_fillet_after_the_concave_corner() {
     let b = fillet(&b, &owned(&pairs), r, "round").unwrap();
     assert_expected(&b, degrees, r);
 }
+
+#[test]
+fn the_rims_round_the_same_however_their_pairs_name_their_faces() {
+    // The fillet of the first test, the rims' pairs naming their faces by turns the end first and
+    // the side first. The concave corner is rounded first, and each rim then runs from the step
+    // over the corner's round on to the riser, one tangent chain the ball rolls along. Each edge
+    // is run on the face its pair names first, the edge over the round on the face it shares with
+    // the edge it was picked from: along the chain that hops from the end to a side and back, and
+    // the ball must take each edge on whichever side carries the chain on. The same pairs each
+    // named the other way round hop the other way: both are the one solid.
+    let (degrees, r) = (2.0, 5.0);
+    let rims = rim("l.start").into_iter().chain(rim("l.end"));
+    let mut pairs: Vec<(String, String)> = (0..6).map(upright).collect();
+    pairs.extend(
+        rims.enumerate()
+            .map(|(k, (a, b))| if k % 2 == 0 { (a, b) } else { (b, a) }),
+    );
+    let swapped: Vec<(String, String)> =
+        pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+    let body = drafted_l(degrees);
+    let b = fillet(&body, &owned(&pairs), r, "round").unwrap();
+    assert_expected(&b, degrees, r);
+    let c = fillet(&body, &owned(&swapped), r, "round").unwrap();
+    assert_expected(&c, degrees, r);
+    let (v, w) = (measure::volume(&b), measure::volume(&c));
+    assert!((v - w).abs() <= 1e-9 * v, "volume {v} against {w}");
+}

@@ -396,6 +396,16 @@ impl Shape {
     fn ball(&self) -> bool {
         matches!(self, Shape::Ball { .. })
     }
+
+    /// Whether the section is the same either way round, its two sides swapped: a chain's edges
+    /// may then be run on either side ([`oriented`]).
+    fn even(&self) -> bool {
+        match *self {
+            Shape::Ball { .. } | Shape::Circle { .. } => true,
+            Shape::Bevel { setback } => setback[0] == setback[1],
+            Shape::Angled { .. } => false,
+        }
+    }
 }
 
 /// The length along an open chain whose sections' sizes vary, held as a [`Stretch`]'s panels of
@@ -3959,6 +3969,62 @@ fn run_to(roll: &Roll, i: usize, v: f64, from: &Section, to: Point3) -> Result<f
     Ok(v + d)
 }
 
+/// `picked`, each edge in its place, its two sides swapped where that makes the edges one chain
+/// run the way side 0's faces use them ([`chain`]), for a `shape` the same either way round. Side 0
+/// of an edge a fillet's pairs name is the face its pair names first, and of an edge picked as
+/// running on from it, the face the two share: where the pairs name the faces of a tangent chain's
+/// edges in mixed order, side 0 hops from the faces on one side of the chain to those on the
+/// other, and the side-0 coedges do not run on head to tail. Unchanged where the edges are a chain
+/// already, where `shape` is not even, and where no choice of sides makes them one.
+fn oriented(body: &Brep, picked: &[Picked], shape: Shape) -> Vec<Picked> {
+    if picked.len() < 2 || !shape.even() || chain(body, picked).is_some() {
+        return picked.to_vec();
+    }
+    let side0 = |i: usize, swap: bool| picked[i].coedges[usize::from(swap)];
+    // Grown from the first edge, each way round: each edge left joins on the side whose coedge
+    // starts where the chain ends or ends where it starts.
+    for first in [false, true] {
+        let mut swap: Vec<Option<bool>> = vec![None; picked.len()];
+        swap[0] = Some(first);
+        let mut head = body.coedge_start(side0(0, first));
+        let mut tail = body.coedge_end(side0(0, first));
+        while let Some((i, s)) = (0..picked.len())
+            .filter(|&i| swap[i].is_none())
+            .flat_map(|i| [(i, false), (i, true)])
+            .find(|&(i, s)| {
+                body.coedge_start(side0(i, s)) == tail || body.coedge_end(side0(i, s)) == head
+            })
+        {
+            swap[i] = Some(s);
+            let c = side0(i, s);
+            if body.coedge_start(c) == tail {
+                tail = body.coedge_end(c);
+            } else {
+                head = body.coedge_start(c);
+            }
+        }
+        let Some(swap) = swap.into_iter().collect::<Option<Vec<bool>>>() else {
+            continue;
+        };
+        let out: Vec<Picked> = picked
+            .iter()
+            .zip(swap)
+            .map(|(pk, s)| {
+                let mut pk = pk.clone();
+                if s {
+                    pk.faces.swap(0, 1);
+                    pk.coedges.swap(0, 1);
+                }
+                pk
+            })
+            .collect();
+        if chain(body, &out).is_some() {
+            return out;
+        }
+    }
+    picked.to_vec()
+}
+
 /// The picked edges as one chain run the way side 0's faces use them, closed or open, or `None`.
 fn chain(body: &Brep, picked: &[Picked]) -> Option<(Vec<Link>, bool)> {
     let end_of = |i: usize| body.coedge_end(picked[i].coedges[0]);
@@ -4036,6 +4102,7 @@ pub(super) fn swept(
         Shape::Circle { .. } => Some("a round of varying radius along a curved edge"),
         Shape::Bevel { .. } | Shape::Angled { .. } => Some("a chamfer along a curved edge"),
     };
+    let picked = &oriented(body, picked, shape);
     let made = swept_either(ctx, body, picked, shape, from, names, spines);
     match (made, what) {
         (Err(Error::Unsupported(m)), Some(what)) => Err(Error::Unsupported(m.replacen(
@@ -4102,6 +4169,7 @@ pub(super) fn solid(
     spec: &tool::Spec,
 ) -> Result<Brep> {
     let shape = Shape::Ball { radius };
+    let picked = &oriented(body, picked, shape);
     let made = |past: Past| {
         swept_past(
             ctx,

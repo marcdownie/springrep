@@ -293,38 +293,10 @@ fn rounds_meeting_at_a_curved_corner_no_ball_closes_are_refused() {
             refused.map(|b| measure::volume(&b))
         );
     }
-    // A half-disc boss on a block, its flat face flush with the block's side: at each end of the
-    // boss's foot its concave round meets the convex rounds up its side and along the block's
-    // top edge. Those are made one after the other, the convex ones as a chain round the concave
-    // round, which they do not run on along.
-    let block = extrude(
-        &Profile::rect(Vec2::new(0.0, 5.0), 20.0, 10.0),
-        &at_z(-5.0),
-        5.0,
-        "block",
-    )
-    .unwrap();
-    let boss = extrude(&half_disc(3.0), &at_z(0.0), 4.0, "boss").unwrap();
-    let body = union(&block, &boss).unwrap();
-    let foot = |e: EdgeId| {
-        let x = body.edge(e);
-        [x.start, x.end].iter().any(|&v| {
-            let p = body.vertex(v).point;
-            p.y.abs() < 1e-9 && p.z.abs() < 1e-9 && (p.x.abs() - 3.0).abs() < 1e-9
-        })
-    };
-    let edges: Vec<EdgeId> = body.edge_ids().filter(|&e| foot(e)).collect();
-    assert_eq!(edges.len(), 5);
-    let refused = fillet_edges(&body, &edges, 1.0, "f");
-    assert!(
-        matches!(refused, Err(Error::Unsupported(_))),
-        "{:?}",
-        refused.map(|b| measure::volume(&b))
-    );
-    // The same boss standing against a wall that rises past it from the floor: each corner of its
-    // foot is concave, of the floor, the wall and the boss, and the boss's cylinder bends into the
-    // material the corner's ball adds, round behind which no plane separates it from the air the
-    // corner keeps. Refused, the corner named.
+    // A half-disc boss standing against a wall that rises past it from the floor, its flat face
+    // flush with the wall: each corner of its foot is concave, of the floor, the wall and the
+    // boss, and the boss's cylinder bends into the material the corner's ball adds, round behind
+    // which no plane separates it from the air the corner keeps. Refused, the corner named.
     let floor = extrude(
         &Profile::rect(Vec2::new(0.0, 5.0), 20.0, 10.0),
         &at_z(0.0),
@@ -356,4 +328,75 @@ fn rounds_meeting_at_a_curved_corner_no_ball_closes_are_refused() {
         "{:?}",
         refused.map(|b| measure::volume(&b))
     );
+}
+
+#[test]
+fn a_boss_s_foot_and_the_edges_up_its_side_and_along_the_block_round_in_one_call_as_in_two() {
+    // A half-disc boss on a block, its flat face flush with the block's side: at each end of the
+    // boss's foot its concave round meets the convex rounds up its side and along the block's
+    // top edge. Those are made one after the other, the convex ones as a chain round the concave
+    // round, which they do not run on along: each of them on the flush face and on the face it
+    // was picked by, which the chain must take on whichever side carries it on. Made so in one
+    // call, the solid is the one made in two, the concave round first and then the convex edges
+    // round it on the result.
+    let block = extrude(
+        &Profile::rect(Vec2::new(0.0, 5.0), 20.0, 10.0),
+        &at_z(-5.0),
+        5.0,
+        "block",
+    )
+    .unwrap();
+    let boss = extrude(&half_disc(3.0), &at_z(0.0), 4.0, "boss").unwrap();
+    let body = union(&block, &boss).unwrap();
+    let ends = |b: &Brep, e: EdgeId| {
+        let x = b.edge(e);
+        [b.vertex(x.start).point, b.vertex(x.end).point]
+    };
+    let at_foot = |p: Vec3| p.y.abs() < 1e-9 && p.z.abs() < 1e-9 && (p.x.abs() - 3.0).abs() < 1e-9;
+    let edges: Vec<EdgeId> = body
+        .edge_ids()
+        .filter(|&e| ends(&body, e).into_iter().any(at_foot))
+        .collect();
+    assert_eq!(edges.len(), 5);
+    let r = 1.0;
+    let one = fillet_edges(&body, &edges, r, "f").unwrap();
+    // The foot's arc, then each edge of the flush face but its bottom, its ends and the boss's top.
+    let foot: Vec<EdgeId> = edges
+        .iter()
+        .copied()
+        .filter(|&e| ends(&body, e).into_iter().all(at_foot))
+        .collect();
+    assert_eq!(foot.len(), 1);
+    let rounded = fillet_edges(&body, &foot, r, "c").unwrap();
+    let flush: Vec<EdgeId> = rounded
+        .edge_ids()
+        .filter(|&e| {
+            let on_flush = rounded.coedge_ids().any(|c| {
+                rounded.coedge(c).edge == e
+                    && rounded
+                        .face(rounded.coedge_face(c))
+                        .names
+                        .iter()
+                        .any(|n| n.to_string() == "boss.flat")
+            });
+            let [p, q] = ends(&rounded, e);
+            let both = |f: fn(Vec3) -> bool| f(p) && f(q);
+            on_flush
+                && !both(|p| (p.z - 4.0).abs() < 1e-9)
+                && !both(|p| (p.z + 5.0).abs() < 1e-9)
+                && !both(|p| (p.x.abs() - 10.0).abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(flush.len(), 6);
+    let two = fillet_edges(&rounded, &flush, r, "v").unwrap();
+    for b in [&one, &two] {
+        let issues = check::check(b);
+        assert!(issues.is_empty(), "{issues:?}");
+        let m = mesh::tessellate(b, &MeshOptions::new(0.2, 0.5)).unwrap();
+        for s in b.solid_ids() {
+            assert!(mesh::report(b, &m, s).watertight());
+        }
+    }
+    let (v, w) = (measure::volume(&one), measure::volume(&two));
+    assert!((v - w).abs() <= 1e-9 * w, "volume {v} against {w}");
 }
