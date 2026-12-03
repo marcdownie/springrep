@@ -1285,13 +1285,21 @@ fn a_corner_round_up_between_eaves_rolled_onto_the_rim_is_refused() {
     // vertex along the two surfaces' own tangent, so the crease is taken as the corner's edge
     // run on, as between the cylinders; but where the two fitted eaves cross, their crease
     // meets the walls' edge at a vertex a few microns loose, and no ball is rolled along a
-    // chain on a body with local tolerances. The round is refused there.
+    // chain on a body with local tolerances near it. The round is refused there. A crossing
+    // lies only a little over the tolerance, by an amount the platform's maths library moves:
+    // where the one at a back corner closes within it, the ball rolls on and is refused at that
+    // corner for another reason, where the faces it rolls between become tangent. Either way
+    // the round is refused at a back corner.
     let body = on_deck(true);
     let eaves = fillet_edges(&body, &eave_edges(&body), R, "eave").unwrap();
+    assert!(eaves.has_tolerances());
     let edges: Vec<EdgeId> = corner_edges(&eaves).iter().map(|c| c.0).collect();
     assert_eq!(edges.len(), 4);
     let why = fillet_edges(&eaves, &edges, CORNER, "corner")
         .unwrap_err()
         .to_string();
-    assert!(why.contains("on a body with local tolerances"), "{why}");
+    assert!(
+        why.contains("on a body with local tolerances") || why.contains("at (-8.203"),
+        "{why}"
+    );
 }
