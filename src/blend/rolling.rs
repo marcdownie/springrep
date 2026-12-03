@@ -1291,19 +1291,34 @@ impl Roll<'_> {
     fn foot_on_at(&self, f: FaceId, q: Point3) -> (Point3, Vec3, Vec2) {
         let s = self.surface(f);
         let uv = s.project(q);
-        if let Surface::Nurbs(n) = s
-            && let Some(uv) = extended_foot(n, q, uv)
-        {
-            let face = self.body.face(f);
-            let nrm = s.normal(uv.x, uv.y);
-            return (
-                s.eval(uv.x, uv.y),
-                if face.reversed { -nrm } else { nrm },
-                uv,
-            );
+        if let Surface::Nurbs(n) = s {
+            let uv = extended_foot(n, q, uv).unwrap_or(uv);
+            return self.foot_there(f, n, q, uv);
         }
         let p = s.eval(uv.x, uv.y);
         (p, outward(self.body, f, p), uv)
+    }
+
+    /// The foot of `q` on face `f`'s spline surface `n` found at `uv`, polished by Newton to the
+    /// rounding of its coordinates, with the outward normal there. A search stops within a
+    /// tolerance of the foot, short of it by an amount that depends on where it started: a foot
+    /// carried on and one sought would differ by that much, and so would the sections settled
+    /// on them, enough to tip what is decided at a tolerance further on, one way on one maths
+    /// library and the other way on another. Polished, a foot is the same wherever its search
+    /// began.
+    fn foot_there(&self, f: FaceId, n: &NurbsSurface, q: Point3, uv: Vec2) -> (Point3, Vec3, Vec2) {
+        let uv = polished_foot(n, q, uv);
+        let nrm = self.surface(f).normal(uv.x, uv.y);
+        let p = n.eval(uv.x, uv.y);
+        (
+            p,
+            if self.body.face(f).reversed {
+                -nrm
+            } else {
+                nrm
+            },
+            uv,
+        )
     }
 
     /// The foot on face `f`'s surface of `q`, found by Newton from the parameters `hint` of a foot
@@ -1315,21 +1330,20 @@ impl Roll<'_> {
         let reversed = self.body.face(f).reversed;
         // A spline's foot past the edge of its parameters lies on its end spans run on, as
         // [`Roll::foot_on`] finds it: carried on from there, or from the edge.
-        let placed = match s {
-            Surface::Nurbs(ns) => {
-                let placed = within_domain(ns, hint).then(|| s.project_onward_at(q, hint));
-                let start = placed.map_or(hint, |x| x.0);
-                if (!within_domain(ns, start) || on_domain_edge(ns, start))
-                    && let Some(uv) = extended_foot_from(ns, q, start)
-                {
-                    let n = s.normal(uv.x, uv.y);
-                    return (s.eval(uv.x, uv.y), if reversed { -n } else { n }, uv);
-                }
-                placed
-            }
-            _ => None,
-        };
-        let (uv, p, n) = placed.unwrap_or_else(|| s.project_onward_at(q, hint));
+        if let Surface::Nurbs(ns) = s {
+            let start = if within_domain(ns, hint) {
+                s.project_onward_at(q, hint).0
+            } else {
+                hint
+            };
+            let uv = if !within_domain(ns, start) || on_domain_edge(ns, start) {
+                extended_foot_from(ns, q, start).unwrap_or(start)
+            } else {
+                start
+            };
+            return self.foot_there(f, ns, q, uv);
+        }
+        let (uv, p, n) = s.project_onward_at(q, hint);
         (p, if reversed { -n } else { n }, uv)
     }
 
@@ -1923,28 +1937,55 @@ impl Roll<'_> {
             }
             None => self.foot_at(i, k, q),
         };
+        // Feet are carried on only over short steps: from afar Newton's first steps move far,
+        // and a foot carried on along with them would keep to the part of its face it started on,
+        // where the nearest point may have passed to another, and the ball settle elsewhere than
+        // where the feet sought at each step take it. Until a step is shorter than a thousandth
+        // of the radius, the feet are sought.
         let start = [search(0, c), search(1, c)];
-        let face = [start[0].2, start[1].2];
+        let mut face = [start[0].2, start[1].2];
         let mut uv = [start[0].3, start[1].3];
-        let off_plane = |q: Point3, uv: [Vec2; 2]| {
-            let (_, na, _) = self.foot_near(face[0], q, uv[0]);
-            let (_, nb, _) = self.foot_near(face[1], q, uv[1]);
-            (q - e).dot(na.cross(nb).unit_or_zero())
+        let mut carried = false;
+        let off_plane = |q: Point3, face: [FaceId; 2], uv: [Vec2; 2], carried: bool| {
+            let n = |k: usize| {
+                if carried {
+                    self.foot_near(face[k], q, uv[k]).1
+                } else {
+                    search(k, q).1
+                }
+            };
+            (q - e).dot(n(0).cross(n(1)).unit_or_zero())
         };
-        let third = |q: Point3, uv: [Vec2; 2]| {
+        let third = |q: Point3, face: [FaceId; 2], uv: [Vec2; 2], carried: bool| {
             if self.spine {
-                off_plane(q, uv)
+                off_plane(q, face, uv, carried)
             } else {
                 (q - e).dot(along)
             }
         };
-        for _ in 0..60 {
-            let (pa, na, ua) = self.foot_near(face[0], c, uv[0]);
-            let (pb, nb, ub) = self.foot_near(face[1], c, uv[1]);
-            uv = [ua, ub];
+        for step_count in 0..60 {
+            let (pa, na, pb, nb) = if carried {
+                let (pa, na, ua) = self.foot_near(face[0], c, uv[0]);
+                let (pb, nb, ub) = self.foot_near(face[1], c, uv[1]);
+                uv = [ua, ub];
+                (pa, na, pb, nb)
+            } else {
+                let (sa, sb) = if step_count == 0 {
+                    (start[0], start[1])
+                } else {
+                    (search(0, c), search(1, c))
+                };
+                face = [sa.2, sb.2];
+                uv = [sa.3, sb.3];
+                (sa.0, sa.1, sb.0, sb.1)
+            };
             let row = if self.spine {
                 let h = 1e-6 * (1.0 + self.radius);
-                let d = |v: Vec3| (off_plane(c + v * h, uv) - off_plane(c - v * h, uv)) / (2.0 * h);
+                let d = |v: Vec3| {
+                    (off_plane(c + v * h, face, uv, carried)
+                        - off_plane(c - v * h, face, uv, carried))
+                        / (2.0 * h)
+                };
                 Vec3::new(d(Vec3::X), d(Vec3::Y), d(Vec3::Z))
             } else {
                 along
@@ -1952,12 +1993,13 @@ impl Roll<'_> {
             let f = [
                 (c - pa).dot(na) - self.side * self.radius,
                 (c - pb).dot(nb) - self.side * self.radius,
-                third(c, uv),
+                third(c, face, uv, carried),
             ];
             let Some(step) = solve3([na, nb, row], f) else {
                 return Ok(None);
             };
             c -= step;
+            carried = step.norm() <= 1e-3 * self.radius;
             if step.norm() <= 1e-3 * tol::LINEAR {
                 // Settled where the feet sought over the faces are the ones carried on.
                 let (a, na, fa, _) = search(0, c);
@@ -1973,7 +2015,7 @@ impl Roll<'_> {
                 let misses = [
                     (c - a).dot(na) - self.side * self.radius,
                     (c - b).dot(nb) - self.side * self.radius,
-                    third(c, uv),
+                    third(c, face, uv, true),
                 ];
                 if misses.iter().any(|x| x.abs() > SETTLED) {
                     return Ok(None);
@@ -2829,6 +2871,45 @@ fn extended_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Option<Vec2> {
         return None;
     }
     extended_foot_from(n, q, uv)
+}
+
+/// The foot of `q` on spline `n` from `uv`, a foot found to within a search's tolerance, by Newton
+/// on the distance's gradient until a step moves the point by no more than its coordinates'
+/// rounding. A foot inside the parameters is kept inside, and one on their edge or past it, on
+/// the end spans run on, is polished there; where Newton would leave the parameters, find no
+/// step, or move the point further than the search could have left it short, `uv` stands.
+fn polished_foot(n: &NurbsSurface, q: Point3, uv: Vec2) -> Vec2 {
+    let inside = within_domain(n, uv) && !on_domain_edge(n, uv);
+    let start = n.eval(uv.x, uv.y);
+    let mut at = uv;
+    for _ in 0..4 {
+        let [p, su, sv, suu, suv, svv] = n.d2(at.x, at.y);
+        let r = p - q;
+        let (a, b, d) = (
+            su.dot(su) + r.dot(suu),
+            su.dot(sv) + r.dot(suv),
+            sv.dot(sv) + r.dot(svv),
+        );
+        let det = a * d - b * b;
+        if det.is_nan() || det.abs() <= 1e-300 {
+            return uv;
+        }
+        let (gu, gv) = (r.dot(su), r.dot(sv));
+        let step = Vec2::new((d * gu - b * gv) / det, (a * gv - b * gu) / det);
+        let next = at - step;
+        if inside && !within_domain(n, next) {
+            return uv;
+        }
+        at = next;
+        let moved = (su * step.x + sv * step.y).norm();
+        if moved <= 4.0 * f64::EPSILON * (1.0 + q.norm()) {
+            break;
+        }
+    }
+    if n.eval(at.x, at.y).dist(start) > tol::LINEAR {
+        return uv;
+    }
+    at
 }
 
 /// Whether `uv` lies on an edge of spline `n`'s parameters that no period joins to another.
